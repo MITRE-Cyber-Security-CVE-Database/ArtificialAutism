@@ -1,4 +1,8 @@
 torch>=2.11.0
 datasets>=3.6.0
 loguru>=0.7.3
-open-mythos
+transformers>=4.40.0
+# Install this checkout from the repository root instead of the PyPI
+# package named open-mythos, which is the upstream project and can shadow
+# local sources:
+#   pip install -e .

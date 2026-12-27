@@ -7,11 +7,26 @@ Single GPU:
 
 Multi-GPU:
     torchrun --nproc_per_node=$(python -c "import torch; print(torch.cuda.device_count())") training/3b_fine_web_edu.py
+
+Inspect configuration without starting a run:
+    python training/3b_fine_web_edu.py --help
+    python training/3b_fine_web_edu.py --dry-run
 """
 
-import os
+import argparse
 import math
+import os
+import sys
 import time
+from pathlib import Path
+
+# `python training/3b_fine_web_edu.py` puts training/ on sys.path, not the
+# repository root, so `import open_mythos` fails unless the package was
+# installed. Prefer the checkout that contains this script.
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 import torch
 import torch.nn as nn
 import torch.distributed as dist
@@ -54,6 +69,11 @@ class FineWebEduDataset(IterableDataset):
     from the beginning. Acceptable at pretraining scale: the chance of
     re-playing the same tokens before the run ends is negligible versus the
     cost of a true resumable loader.
+
+    When a shard is exhausted it is reopened from the start, so iteration
+    continues for the whole run instead of raising StopIteration in the
+    training loop. A shard that yields no tokens at all raises RuntimeError
+    rather than spinning forever.
     """
 
     def __init__(self, encoding, seq_len: int, subset: str, rank: int, world_size: int):
@@ -89,22 +109,35 @@ class FineWebEduDataset(IterableDataset):
         total_shards = self.world_size * num_workers
         shard_index = self.rank * num_workers + worker_id
 
-        ds = load_dataset(
-            "HuggingFaceFW/fineweb-edu",
-            name=self.subset,
-            split="train",
-            streaming=True,
-        ).shard(num_shards=total_shards, index=shard_index)
-
         buf = []
-        for sample in ds:
-            buf.extend(self.encoding.encode(sample["text"]))
-            while len(buf) >= self.seq_len + 1:
-                chunk = buf[: self.seq_len + 1]
-                buf = buf[self.seq_len + 1 :]
-                yield (
-                    torch.tensor(chunk[:-1], dtype=torch.long),
-                    torch.tensor(chunk[1:], dtype=torch.long),
+        while True:
+            produced = False
+            ds = load_dataset(
+                "HuggingFaceFW/fineweb-edu",
+                name=self.subset,
+                split="train",
+                streaming=True,
+            ).shard(num_shards=total_shards, index=shard_index)
+
+            for sample in ds:
+                text = sample.get("text") if isinstance(sample, dict) else None
+                if not text:
+                    continue
+                buf.extend(self.encoding.encode(text))
+                while len(buf) >= self.seq_len + 1:
+                    chunk = buf[: self.seq_len + 1]
+                    buf = buf[self.seq_len + 1 :]
+                    produced = True
+                    yield (
+                        torch.tensor(chunk[:-1], dtype=torch.long),
+                        torch.tensor(chunk[1:], dtype=torch.long),
+                    )
+
+            if not produced:
+                raise RuntimeError(
+                    "FineWeb-Edu shard "
+                    f"{shard_index}/{total_shards} produced no training tokens "
+                    f"for seq_len={self.seq_len}."
                 )
 
 
@@ -140,9 +173,9 @@ def get_lr(step: int, warmup: int, total: int, max_lr: float, min_lr: float) -> 
     Returns:
         Scalar learning rate for this step.
     """
-    if step < warmup:
+    if warmup > 0 and step < warmup:
         return max_lr * step / warmup
-    if step >= total:
+    if step >= total or total <= warmup:
         return min_lr
     decay = (step - warmup) / (total - warmup)
     return min_lr + 0.5 * (max_lr - min_lr) * (1.0 + math.cos(math.pi * decay))
@@ -247,6 +280,9 @@ def save_checkpoint(
     )
     os.replace(tmp_path, final_path)
 
+    # ``[:-keep_last]`` is empty when keep_last == 0, which would retain every
+    # checkpoint. Always retain at least the checkpoint that was just written.
+    keep_last = max(keep_last, 1)
     for old in _list_ckpts(ckpt_dir)[:-keep_last]:
         try:
             os.remove(old)
@@ -304,11 +340,102 @@ def load_checkpoint(model, optimizer, path: str, ddp: bool) -> int:
 
 
 # ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {value}")
+    return parsed
+
+
+def _non_negative_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {value}")
+    return parsed
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """CLI for the pretraining script. Defaults match the original constants."""
+    parser = argparse.ArgumentParser(
+        description="OpenMythos pretraining on FineWeb-Edu with FSDP + AdamW.",
+    )
+    parser.add_argument("--seq-len", type=_positive_int, default=2048)
+    parser.add_argument("--micro-batch", type=_positive_int, default=4)
+    parser.add_argument("--target-tokens", type=_positive_int, default=30_000_000_000)
+    parser.add_argument(
+        "--steps",
+        type=_non_negative_int,
+        default=None,
+        help="Override the number of optimizer steps (default: target-tokens / global batch).",
+    )
+    parser.add_argument("--warmup-steps", type=_non_negative_int, default=2000)
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--weight-decay", type=float, default=0.1)
+    parser.add_argument("--log-every", type=_positive_int, default=10)
+    parser.add_argument("--ckpt-every", type=_positive_int, default=1000)
+    parser.add_argument("--ckpt-dir", default="checkpoints")
+    parser.add_argument(
+        "--dataset-subset",
+        default="sample-10BT",
+        help='FineWeb-Edu config name (for example "sample-10BT", "sample-100BT", or "default").',
+    )
+    parser.add_argument("--num-workers", type=_non_negative_int, default=4)
+    parser.add_argument(
+        "--device",
+        choices=("cpu", "cuda"),
+        default=None,
+        help="Force a device for single-process runs. Default: CUDA if available, else CPU.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the resolved training configuration and exit without loading the tokenizer, dataset, or model.",
+    )
+    return parser
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    if args.lr <= 0:
+        parser.error("--lr must be > 0")
+    if args.weight_decay < 0:
+        parser.error("--weight-decay must be >= 0")
+    if not args.ckpt_dir:
+        parser.error("--ckpt-dir must be a non-empty path")
+    if not args.dataset_subset:
+        parser.error("--dataset-subset must be a non-empty name")
+    return args
+
+
+def resolve_total_steps(
+    target_tokens: int,
+    world_size: int,
+    micro_batch: int,
+    grad_accum: int,
+    seq_len: int,
+    steps_override: int | None,
+) -> tuple[int, int]:
+    """Return (total_steps, global_batch_tokens)."""
+    global_batch_tok = world_size * micro_batch * grad_accum * seq_len
+    if global_batch_tok <= 0:
+        raise ValueError("global batch token count must be positive")
+    if steps_override is not None:
+        return steps_override, global_batch_tok
+    return target_tokens // global_batch_tok, global_batch_tok
+
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
 
-def main():
+def main(argv: list[str] | None = None):
     """
     End-to-end pretraining entry point.
 
@@ -332,15 +459,18 @@ def main():
         8. Write a final checkpoint if the last save wasn't aligned to
            `ckpt_every`, then barrier + tear down the process group.
 
-    All hyperparameters are literal constants in this function by design —
-    pretraining runs are long-lived and each run pins exact settings; a
-    CLI/config layer is deliberately avoided to keep the file self-auditable.
+    Defaults match the original constants. CLI flags override them, and
+    ``--dry-run`` / ``--help`` exit before the tokenizer, dataset, or model
+    are loaded.
     """
+    args = parse_args(argv)
     # ------------------------------------------------------------------
     # Distributed init
     # ------------------------------------------------------------------
     ddp = int(os.environ.get("RANK", -1)) != -1
     if ddp:
+        if args.device == "cpu":
+            raise SystemExit("--device cpu cannot be combined with a torchrun distributed launch")
         dist.init_process_group("nccl")
         rank = int(os.environ["RANK"])
         local_rank = int(os.environ["LOCAL_RANK"])
@@ -350,7 +480,12 @@ def main():
     else:
         rank = local_rank = 0
         world_size = 1
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        if args.device == "cuda" and not torch.cuda.is_available():
+            raise SystemExit("--device cuda requested but CUDA is not available")
+        if args.device is not None:
+            device = args.device
+        else:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
 
     master = rank == 0
 
@@ -360,6 +495,36 @@ def main():
         )
 
     # ------------------------------------------------------------------
+    # Hyperparameters
+    # ------------------------------------------------------------------
+    seq_len = args.seq_len
+    micro_batch = args.micro_batch
+    target_tokens = args.target_tokens
+    grad_accum = max(1, 256 // (world_size * micro_batch))
+    total_steps, global_batch_tok = resolve_total_steps(
+        target_tokens, world_size, micro_batch, grad_accum, seq_len, args.steps
+    )
+    warmup_steps = args.warmup_steps
+    lr = args.lr
+    wd = args.weight_decay
+    log_every = args.log_every
+    ckpt_every = args.ckpt_every
+    ckpt_dir = args.ckpt_dir
+    dataset_subset = args.dataset_subset
+
+    if args.dry_run:
+        if master:
+            logger.info(
+                "Dry run: "
+                f"device={device} | world_size={world_size} | seq_len={seq_len} | "
+                f"micro_batch={micro_batch} | grad_accum={grad_accum} | "
+                f"global_batch_tokens={global_batch_tok:,} | total_steps={total_steps:,} | "
+                f"warmup_steps={warmup_steps} | ckpt_dir={ckpt_dir} | "
+                f"dataset_subset={dataset_subset}"
+            )
+        return
+
+    # ------------------------------------------------------------------
     # Tokenizer
     # ------------------------------------------------------------------
     encoding = MythosTokenizer()
@@ -367,23 +532,6 @@ def main():
 
     if master:
         logger.info(f"Tokenizer: gpt-oss-20b  |  Vocab size: {vocab_size:,}")
-
-    # ------------------------------------------------------------------
-    # Hyperparameters
-    # ------------------------------------------------------------------
-    seq_len = 2048
-    micro_batch = 4
-    target_tokens = 30_000_000_000
-    grad_accum = max(1, 256 // (world_size * micro_batch))
-    global_batch_tok = world_size * micro_batch * grad_accum * seq_len
-    total_steps = target_tokens // global_batch_tok
-    warmup_steps = 2000
-    lr = 3e-4
-    wd = 0.1
-    log_every = 10
-    ckpt_every = 1000
-    ckpt_dir = "checkpoints"
-    dataset_subset = "sample-10BT"  # → sample-100BT or "default" for full run
 
     if master:
         logger.info(
@@ -435,8 +583,15 @@ def main():
     # ------------------------------------------------------------------
     # Optimizer
     # ------------------------------------------------------------------
+    # Fused AdamW is a CUDA kernel. CPU tensors either error or silently fall
+    # back depending on the torch build, so only request fusion on CUDA.
+    use_fused = str(device).startswith("cuda")
     optimizer = torch.optim.AdamW(
-        model.parameters(), lr=lr, weight_decay=wd, betas=(0.9, 0.95), fused=True
+        model.parameters(),
+        lr=lr,
+        weight_decay=wd,
+        betas=(0.9, 0.95),
+        fused=use_fused,
     )
 
     # ------------------------------------------------------------------
@@ -459,7 +614,12 @@ def main():
     # Dataset + DataLoader
     # ------------------------------------------------------------------
     dataset = FineWebEduDataset(encoding, seq_len, dataset_subset, rank, world_size)
-    loader = DataLoader(dataset, batch_size=micro_batch, num_workers=4, pin_memory=True)
+    loader = DataLoader(
+        dataset,
+        batch_size=micro_batch,
+        num_workers=args.num_workers,
+        pin_memory=str(device).startswith("cuda"),
+    )
 
     # ------------------------------------------------------------------
     # Training loop

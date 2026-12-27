@@ -53,3 +53,13 @@ __all__ = [
     "get_vocab_size",
     "MythosTokenizer",
 ]
+
+
+def load_tokenizer(model_id: str = "openai/gpt-oss-20b") -> MythosTokenizer:
+    """Load the tokenizer advertised by this package's public exports."""
+    return MythosTokenizer(model_id)
+
+
+def get_vocab_size(model_id: str = "openai/gpt-oss-20b") -> int:
+    """Return the vocabulary size of the default or requested tokenizer."""
+    return load_tokenizer(model_id).vocab_size
